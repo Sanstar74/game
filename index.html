@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Donga Police 3D</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<style>
+body{margin:0;overflow:hidden;background:#14213d;color:#fff;font:16px system-ui,sans-serif;touch-action:none;user-select:none}
+canvas{display:block}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#14213dee;text-align:center;padding:16px}
+h1{font-size:44px;margin:0;color:#fca311}
+input,button{font:inherit;padding:12px;border-radius:8px;border:0;width:240px;box-sizing:border-box}
+button{background:#fca311;font-weight:700;cursor:pointer}
+#hud{position:fixed;top:8px;left:0;right:0;text-align:center;font-weight:700;text-shadow:0 1px 4px #000;pointer-events:none}
+#blk{position:fixed;inset:0;background:#000;display:none;pointer-events:none}
+#xh{position:fixed;left:50%;top:50%;width:18px;height:18px;margin:-9px;border:2px solid #fff;border-radius:50%;display:none;pointer-events:none}
+#joy,#fire{position:fixed;bottom:24px;border-radius:50%;display:none}
+#joy{left:24px;width:120px;height:120px;background:#fff3}
+#fire{right:24px;width:90px;height:90px;background:#e63946aa}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="hud"></div><div id="xh"></div><div id="blk"></div>
+<div id="joy"></div><button id="fire">FIRE</button>
+<div id="menu">
+  <h1>Donga Police 3D</h1>
+  <div id="entry" style="display:contents">
+    <input id="name" placeholder="Nee peru" maxlength="10">
+    <button id="create">Room create cheyi</button>
+    <input id="code" placeholder="Room code" maxlength="5">
+    <button id="join">Join avvu</button>
+  </div>
+  <div id="info"></div>
+  <button id="start" hidden>Game start</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const W=140,D=100,HIDE=20,SEEK=150,PRE='dongapolice3d-v1-',TOUCH='ontouchstart' in window;
+const walls=[],bushes=[],pond=[40,62,6];
+const HOUSES=[[8,8,16,12],[40,6,14,12],[100,8,18,14],[10,40,14,14],[32,38,14,12],[96,40,15,14],[120,40,14,12],[10,76,16,14],[55,78,16,14],[105,76,20,14]];
+const meshes3d=[]; // static scene parts built later from the same data
+function addWall(x,z,w,d){walls.push([x,z,w,d])}
+HOUSES.forEach(([x,z,w,d])=>{const t=.5,door=3.2,s=(w-door)/2;
+  addWall(x,z,w,t);addWall(x,z,t,d);addWall(x+w-t,z,t,d);
+  addWall(x,z+d-t,s,t);addWall(x+s+door,z+d-t,s,t);
+  addWall(x+w*.55,z+t,t,d*.5);});
+function rng(a){return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd=rng(2024),trees=[],crates=[];
+const free=(x,z,m)=>!HOUSES.some(([a,b,w,d])=>x>a-m&&x<a+w+m&&z>b-m&&z<b+d+m)&&Math.hypot(x-pond[0],z-pond[1])>pond[2]+m&&Math.hypot(x-70,z-50)>12;
+while(trees.length<45){const x=3+rnd()*(W-6),z=3+rnd()*(D-6);if(free(x,z,3)){trees.push([x,z]);addWall(x-.4,z-.4,.8,.8);}}
+while(bushes.length<28){const x=4+rnd()*(W-8),z=4+rnd()*(D-8);if(free(x,z,3))bushes.push([x,z,2.2]);}
+while(crates.length<16){const x=3+rnd()*(W-6),z=3+rnd()*(D-6);if(free(x,z,2)){crates.push([x,z]);addWall(x-1,z-1,2,2);}}
+
+const blocked=(x,z,r)=>x<r||z<r||x>W-r||z>D-r||Math.hypot(x-pond[0],z-pond[1])<pond[2]+r-.5||
+  walls.some(([a,b,w,d])=>x+r>a&&x-r<a+w&&z+r>b&&z-r<b+d);
+const inBush=p=>bushes.some(([x,z,r])=>Math.hypot(p.x-x,p.z-z)<r-.4);
+
+let peer,host=false,myId,conns={},players={},bullets=[],phase='lobby',endAt=0,msg='',view=null,hostConn,roomCode='';
+const keys={};let joy=[0,0],fireHeld=false,yaw=0;
+
+function spawn(){return{x:70+Math.random()*6-3,z:50+Math.random()*6-3}}
+function addPlayer(id,name){players[id]={name:String(name||'Player').slice(0,10),...spawn(),a:0,police:false,out:false,in:{x:0,y:0,a:0,f:false},cd:0};}
+function startGame(){
+  const ids=Object.keys(players);
+  if(ids.length<2){$('info').textContent='Kaneesam 2 players kavali. Code: '+roomCode;return}
+  const cop=ids[Math.random()*ids.length|0];
+  ids.forEach(id=>Object.assign(players[id],spawn(),{police:id===cop,out:false}));
+  bullets=[];phase='hide';endAt=Date.now()+HIDE*1000;msg='';
+}
+let last=Date.now();
+function tick(){
+  const now=Date.now(),dt=Math.min((now-last)/1000,.1);last=now;
+  if(phase==='hide'&&now>=endAt){phase='seek';endAt=now+SEEK*1000;}
+  const live=phase==='hide'||phase==='seek';
+  for(const p of Object.values(players)){
+    if(!live||p.out)continue;
+    p.a=p.in.a;
+    if(p.police&&phase==='hide')continue;
+    let{x,y,f}=p.in;const m=Math.hypot(x,y);
+    if(m>.1){x/=Math.max(m,1);y/=Math.max(m,1);
+      const dx=-Math.sin(p.a)*y+Math.cos(p.a)*x,dz=-Math.cos(p.a)*y-Math.sin(p.a)*x,s=(p.police?6.5:6)*dt;
+      if(!blocked(p.x+dx*s,p.z,.5))p.x+=dx*s;
+      if(!blocked(p.x,p.z+dz*s,.5))p.z+=dz*s;}
+    if(p.police&&f&&now>p.cd){p.cd=now+600;bullets.push({x:p.x,z:p.z,a:p.a,life:.8});}
+  }
+  for(const b of bullets){
+    for(let i=0;i<4&&b.life>0;i++){
+      b.x+=-Math.sin(b.a)*60*dt/4;b.z+=-Math.cos(b.a)*60*dt/4;
+      if(blocked(b.x,b.z,.05))b.life=0;
+      for(const p of Object.values(players))if(b.life>0&&!p.police&&!p.out&&Math.hypot(p.x-b.x,p.z-b.z)<.9){p.out=true;b.life=0;}
+    }
+    b.life-=dt;
+  }
+  bullets=bullets.filter(b=>b.life>0);
+  if(live){
+    const all=Object.values(players),cop=all.find(p=>p.police),th=all.filter(p=>!p.police);
+    if(!cop){phase='end';msg='Police vellipoyadu. Malli start cheyandi.'}
+    else if(th.every(p=>p.out)){phase='end';msg='Police gelichadu!'}
+    else if(phase==='seek'&&now>=endAt){phase='end';msg='Dongalu gelicharu!'}
+  }
+  const state={players,bullets,phase,left:Math.max(0,Math.ceil((endAt-now)/1000)),msg};
+  for(const[id,c]of Object.entries(conns))if(c.open)c.send({state,you:id});
+  view=state;update();
+}
+function update(){
+  if(!view)return;
+  const wait=view.phase==='lobby'||view.phase==='end',me=view.players[myId];
+  $('menu').hidden=!wait;$('entry').style.display='none';
+  $('start').hidden=!(host&&wait);
+  if(wait)$('info').textContent=`${view.msg} Room code: ${roomCode} | Players: ${Object.values(view.players).map(p=>p.name).join(', ')}`;
+  $('joy').style.display=!wait&&TOUCH?'block':'none';
+  $('fire').style.display=!wait&&TOUCH&&me?.police?'block':'none';
+  $('xh').style.display=!wait&&me?.police?'block':'none';
+  $('blk').style.display=me?.police&&view.phase==='hide'?'block':'none';
+}
+const fail=t=>{$('info').textContent=t};
+$('create').onclick=()=>{
+  roomCode=Math.random().toString(36).slice(2,7).toUpperCase().padEnd(5,'X');
+  fail('Room create avthondi...');
+  peer=new Peer(PRE+roomCode);
+  peer.on('error',e=>fail('Connection error: '+e.type+'. Page refresh cheyi'));
+  peer.on('open',()=>{host=true;myId='host';addPlayer(myId,$('name').value);setInterval(tick,50);});
+  peer.on('connection',c=>{
+    c.on('data',d=>{
+      if(d.join!==undefined&&Object.keys(players).length<10){conns[c.peer]=c;addPlayer(c.peer,d.join);if(phase==='hide'||phase==='seek')players[c.peer].out=true;}
+      else if(d.in&&players[c.peer])players[c.peer].in={x:+d.in.x||0,y:+d.in.y||0,a:+d.in.a||0,f:!!d.in.f};
+    });
+    c.on('close',()=>{delete conns[c.peer];delete players[c.peer];});
+  });
+};
+$('join').onclick=()=>{
+  roomCode=$('code').value.trim().toUpperCase();
+  if(roomCode.length!==5)return fail('5 letters code enter cheyi');
+  fail('Join avthunnav...');
+  peer=new Peer();
+  peer.on('error',e=>fail('Room dorakaledu ('+e.type+'). Code check chesi refresh cheyi'));
+  peer.on('open',()=>{
+    hostConn=peer.connect(PRE+roomCode);
+    hostConn.on('open',()=>{hostConn.send({join:$('name').value});setInterval(()=>hostConn.send({in:input()}),50);});
+    hostConn.on('data',d=>{view=d.state;myId=d.you;update();});
+    hostConn.on('close',()=>{$('menu').hidden=false;fail('Host vellipoyadu. Page refresh cheyi');});
+  });
+};
+$('start').onclick=startGame;
+
+function input(){
+  const k=c=>keys[c]?1:0;
+  return{x:k('KeyD')+k('ArrowRight')-k('KeyA')-k('ArrowLeft')+joy[0],
+         y:k('KeyW')+k('ArrowUp')-k('KeyS')-k('ArrowDown')-joy[1],a:yaw,f:fireHeld||!!keys.Space};
+}
+onkeydown=e=>keys[e.code]=true;onkeyup=e=>keys[e.code]=false;
+const J=$('joy');
+J.ontouchstart=J.ontouchmove=e=>{e.preventDefault();const r=J.getBoundingClientRect(),t=e.targetTouches[0];
+  joy=[Math.max(-1,Math.min(1,(t.clientX-r.left-60)/45)),Math.max(-1,Math.min(1,(t.clientY-r.top-60)/45))];};
+J.ontouchend=J.ontouchcancel=()=>joy=[0,0];
+$('fire').ontouchstart=e=>{e.preventDefault();fireHeld=true};
+$('fire').ontouchend=$('fire').ontouchcancel=()=>fireHeld=false;
+
+// ---------- 3D scene ----------
+const R=new THREE.WebGLRenderer({antialias:true});document.body.prepend(R.domElement);
+const S=new THREE.Scene(),C=new THREE.PerspectiveCamera(70,1,.1,300);
+const SKY=0x87ceeb,DARK=0x0a1018;
+S.background=new THREE.Color(SKY);S.fog=new THREE.Fog(SKY,60,200);
+S.add(new THREE.HemisphereLight(0xffffff,0x4a7a3a,.9));
+const sun=new THREE.DirectionalLight(0xfff2cc,.8);sun.position.set(50,80,30);S.add(sun);
+const mat=c=>new THREE.MeshLambertMaterial({color:c}),box=(w,h,d,c)=>new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat(c));
+function place(m,x,y,z){m.position.set(x,y,z);S.add(m);return m}
+const ground=place(new THREE.Mesh(new THREE.PlaneGeometry(W+40,D+40),mat(0x5a9e4b)),W/2,0,D/2);ground.rotation.x=-Math.PI/2;
+const road=(x,z,w,d)=>{const m=place(new THREE.Mesh(new THREE.PlaneGeometry(w,d),mat(0xb8a77a)),x,.03,z);m.rotation.x=-Math.PI/2};
+road(W/2,50,W,6);road(70,D/2,6,D);
+const pm=place(new THREE.Mesh(new THREE.CircleGeometry(pond[2],32),mat(0x3a86c8)),pond[0],.05,pond[1]);pm.rotation.x=-Math.PI/2;
+walls.slice(0,HOUSES.length*6).forEach(([x,z,w,d],i)=>place(box(w,4,d,i%6===5?0xd8c9a8:0x9c4a3a),x+w/2,2,z+d/2));
+HOUSES.forEach(([x,z,w,d])=>place(box(w+.6,.4,d+.6,0x5b3a29),x+w/2,4.2,z+d/2).visible=false);
+trees.forEach(([x,z])=>{place(new THREE.Mesh(new THREE.CylinderGeometry(.3,.4,3,8),mat(0x6b4423)),x,1.5,z);
+  place(new THREE.Mesh(new THREE.ConeGeometry(2,5,8),mat(0x2e7d32)),x,5,z);});
+crates.forEach(([x,z])=>place(box(2,2,2,0xb5853a),x,1,z));
+bushes.forEach(([x,z,r])=>{const m=new THREE.Mesh(new THREE.SphereGeometry(r,12,10),mat(0x1f7a35));m.scale.y=.9;place(m,x,r*.8,z);});
+
+function label(t,c){const cv=document.createElement('canvas');cv.width=256;cv.height=64;const g=cv.getContext('2d');
+  g.font='bold 40px system-ui';g.textAlign='center';g.lineWidth=6;g.strokeStyle='#000';g.fillStyle=c;g.strokeText(t,128,46);g.fillText(t,128,46);
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(cv),transparent:true}));s.scale.set(4,1,1);s.position.y=2.7;return s;}
+function makePlayer(p){
+  const g=new THREE.Group(),col=p.police?0x1d4ed8:0x222222;
+  const body=new THREE.Mesh(new THREE.CylinderGeometry(.5,.5,1.4,12),mat(col));body.position.y=.9;
+  const head=new THREE.Mesh(new THREE.SphereGeometry(.38,12,10),mat(0xe0ac69));head.position.y=1.95;
+  g.add(body,head);
+  if(p.police){const hat=new THREE.Mesh(new THREE.CylinderGeometry(.42,.42,.2,12),mat(0x0b1d5c));hat.position.y=2.3;
+    const gun=box(.15,.2,1.1,0x111111);gun.position.set(.45,1.2,-.6);g.add(hat,gun);}
+  else{const mask=box(.6,.18,.1,0xdd2222);mask.position.set(0,1.98,-.34);g.add(mask);}
+  g.add(label(p.name,p.police?'#8ab4ff':'#fff'));S.add(g);
+  g.position.set(p.x,0,p.z);return g;
+}
+const pm3={},bm3=[];
+function resize(){R.setSize(innerWidth,innerHeight);C.aspect=innerWidth/innerHeight;C.updateProjectionMatrix();}
+addEventListener('resize',resize);resize();
+
+// look controls
+R.domElement.addEventListener('click',()=>{if(!TOUCH&&view&&!document.pointerLockElement)R.domElement.requestPointerLock?.()});
+addEventListener('mousemove',e=>{if(document.pointerLockElement)yaw-=e.movementX*.0025});
+addEventListener('mousedown',e=>{if(document.pointerLockElement&&e.button===0)fireHeld=true});
+addEventListener('mouseup',()=>{if(!TOUCH)fireHeld=false});
+let lt=null;
+R.domElement.addEventListener('touchstart',e=>{lt=e.targetTouches[0].clientX});
+R.domElement.addEventListener('touchmove',e=>{const x=e.targetTouches[0].clientX;if(lt!==null){yaw-=(x-lt)*.006;lt=x}});
+
+function frame(){
+  requestAnimationFrame(frame);
+  if(host&&players[myId])players[myId].in=input();
+  const me=view?.players[myId];if(!me){R.render(S,C);return}
+  const hidden=me.police&&view.phase==='seek';
+  S.fog.color.set(hidden?DARK:SKY);S.background.set(hidden?DARK:SKY);S.fog.near=hidden?4:60;S.fog.far=hidden?38:200;
+  const seen=new Set();
+  for(const[id,p]of Object.entries(view.players)){
+    seen.add(id);
+    let m=pm3[id];if(!m||m.police!==p.police){if(m)S.remove(m);m=pm3[id]=makePlayer(p);m.police=p.police;}
+    m.position.x+=(p.x-m.position.x)*.35;m.position.z+=(p.z-m.position.z)*.35;
+    m.rotation.y=id===myId?yaw:p.a;
+    m.rotation.z=p.out?Math.PI/2:0;m.position.y=p.out?.5:0;
+    m.visible=id===myId||!(me.police&&!p.police&&inBush(p));
+  }
+  for(const id in pm3)if(!seen.has(id)){S.remove(pm3[id]);delete pm3[id];}
+  while(bm3.length<view.bullets.length){const b=new THREE.Mesh(new THREE.SphereGeometry(.12,8,8),new THREE.MeshBasicMaterial({color:0xffdd00}));S.add(b);bm3.push(b);}
+  bm3.forEach((b,i)=>{const v=view.bullets[i];b.visible=!!v;if(v)b.position.set(v.x,1.3,v.z)});
+  const mm=pm3[myId];
+  if(mm){const bx=Math.sin(yaw),bz=Math.cos(yaw);
+    C.position.set(mm.position.x+bx*5.5,3.4,mm.position.z+bz*5.5);
+    C.lookAt(mm.position.x-bx*8,1.3,mm.position.z-bz*8);}
+  R.render(S,C);
+  const alive=Object.values(view.players).filter(p=>!p.police&&!p.out).length;
+  $('hud').textContent=view.phase==='hide'?`${me.police?'Nuvvu POLICE. Kallu moosko':'Nuvvu DONGA. Daakko'}: ${view.left}s`
+    :view.phase==='seek'?`${me.police?'Police':me.out?'Dorikipoyav':'Donga'} | Time ${view.left}s | Migilina dongalu ${alive}`:'';
+}
+frame();
+</script>
+</body>
+</html>
